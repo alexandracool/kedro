@@ -12,10 +12,9 @@ import sys
 import warnings
 from collections import namedtuple
 from datetime import datetime, timezone
-from functools import partial, wraps
+from functools import wraps
 from glob import iglob
 from inspect import getcallargs
-from operator import attrgetter
 from pathlib import Path, PurePath, PurePosixPath
 from typing import (  # noqa: UP035
     TYPE_CHECKING,
@@ -30,8 +29,6 @@ from typing import (  # noqa: UP035
     runtime_checkable,
 )
 
-from cachetools import Cache, cachedmethod
-from cachetools.keys import hashkey
 from typing_extensions import Self
 
 # These are re-exported for backward compatibility
@@ -730,42 +727,59 @@ class AbstractVersionedDataset(AbstractDataset[_DI, _DO], abc.ABC):
             glob_function: Function that is used for finding all paths
                 in a filesystem, which match a given pattern.
         """
+        from threading import RLock
+
         self._filepath = filepath
         self._version = version
         self._exists_function = exists_function or _local_exists
         self._glob_function = glob_function or iglob
-        # 1 entry for load version, 1 for save version
-        self._version_cache = Cache(maxsize=2)  # type: Cache
+        # Manual cache for load and save versions
+        self._cached_load_version: str | None = None
+        self._cached_save_version: str | None = None
+        self._version_cache_lock = RLock()
 
-    # 'key' is set to prevent cache key overlapping for load and save:
-    # https://cachetools.readthedocs.io/en/stable/#cachetools.cachedmethod
-    @cachedmethod(cache=attrgetter("_version_cache"), key=partial(hashkey, "load"))
     def _fetch_latest_load_version(self) -> str:
-        # When load version is unpinned, fetch the most recent existing
-        # version from the given path.
-        pattern = str(self._get_versioned_path("*"))
-        try:
-            version_paths = sorted(self._glob_function(pattern), reverse=True)
-        except Exception as exc:
-            message = (
-                f"Did not find any versions for {self}. This could be "
-                f"due to insufficient permission. Exception: {exc}"
-            )
-            raise VersionNotFoundError(message) from exc
-        most_recent = next(
-            (path for path in version_paths if self._exists_function(path)), None
-        )
-        if not most_recent:
-            message = f"Did not find any versions for {self}"
-            raise VersionNotFoundError(message)
-        return PurePath(most_recent).parent.name
+        """Fetch the most recent existing version from the given path.
 
-    # 'key' is set to prevent cache key overlapping for load and save:
-    # https://cachetools.readthedocs.io/en/stable/#cachetools.cachedmethod
-    @cachedmethod(cache=attrgetter("_version_cache"), key=partial(hashkey, "save"))
+        Results are cached to avoid repeated filesystem operations.
+        """
+        with self._version_cache_lock:
+            # Return cached version if available
+            if self._cached_load_version is not None:
+                return self._cached_load_version
+
+            # When load version is unpinned, fetch the most recent existing
+            # version from the given path.
+            pattern = str(self._get_versioned_path("*"))
+            try:
+                version_paths = sorted(self._glob_function(pattern), reverse=True)
+            except Exception as exc:
+                message = (
+                    f"Did not find any versions for {self}. This could be "
+                    f"due to insufficient permission. Exception: {exc}"
+                )
+                raise VersionNotFoundError(message) from exc
+            most_recent = next(
+                (path for path in version_paths if self._exists_function(path)), None
+            )
+            if not most_recent:
+                message = f"Did not find any versions for {self}"
+                raise VersionNotFoundError(message)
+
+            # Cache and return the result
+            self._cached_load_version = PurePath(most_recent).parent.name
+            return self._cached_load_version
+
     def _fetch_latest_save_version(self) -> str:
-        """Generate and cache the current save version"""
-        return generate_timestamp()
+        """Generate and cache the current save version."""
+        with self._version_cache_lock:
+            # Return cached version if available
+            if self._cached_save_version is not None:
+                return self._cached_save_version
+
+            # Generate new timestamp and cache it
+            self._cached_save_version = generate_timestamp()
+            return self._cached_save_version
 
     def resolve_load_version(self) -> str | None:
         """Compute the version the dataset should be loaded with."""
@@ -818,7 +832,10 @@ class AbstractVersionedDataset(AbstractDataset[_DI, _DO], abc.ABC):
 
         @wraps(save_func)
         def save(self: Self, data: _DI) -> None:
-            self._version_cache.clear()
+            # Clear version cache before saving
+            with self._version_cache_lock:
+                self._cached_load_version = None
+                self._cached_save_version = None
             save_version = (
                 self.resolve_save_version()
             )  # Make sure last save version is set
@@ -844,7 +861,10 @@ class AbstractVersionedDataset(AbstractDataset[_DI, _DO], abc.ABC):
                 warnings.warn(
                     _CONSISTENCY_WARNING.format(save_version, load_version, str(self))
                 )
-                self._version_cache.clear()
+                # Clear cache to ensure consistency
+                with self._version_cache_lock:
+                    self._cached_load_version = None
+                    self._cached_save_version = None
 
         return save
 
@@ -870,7 +890,33 @@ class AbstractVersionedDataset(AbstractDataset[_DI, _DO], abc.ABC):
 
     def _release(self) -> None:
         super()._release()
-        self._version_cache.clear()
+        # Clear version cache
+        with self._version_cache_lock:
+            self._cached_load_version = None
+            self._cached_save_version = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Prepare the dataset for pickling by excluding non-picklable RLock.
+
+        Returns:
+            Dictionary of instance attributes, excluding the lock.
+        """
+        state = self.__dict__.copy()
+        # Remove the unpicklable RLock
+        state.pop("_version_cache_lock", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore the dataset from pickle by recreating the RLock.
+
+        Args:
+            state: Dictionary of instance attributes.
+        """
+        from threading import RLock
+
+        self.__dict__.update(state)
+        # Recreate the RLock after unpickling
+        self._version_cache_lock = RLock()
 
 
 def get_protocol_and_path(
